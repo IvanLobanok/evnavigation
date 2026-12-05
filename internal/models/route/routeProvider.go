@@ -16,5 +16,7 @@ type RouteSegment struct {
 }
 
 type RouteProvider interface {
+	// BuildRoute возвращает последовательные сегменты от from до to с длинами в метрах.
+	// Для совпадающих точек допустим пустой маршрут.
 	BuildRoute(ctx context.Context, from, to RoutePoint) ([]RouteSegment, error)
 }

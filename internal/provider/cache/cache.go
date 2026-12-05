@@ -100,6 +100,7 @@ func New(next route.RouteProvider, store Store, ttl time.Duration, opts ...Optio
 // BuildRoute отдаёт маршрут из кэша или, если его там нет, строит его вложенным провайдером и запоминает.
 //
 // Координаты в ключе округляются до 4 знаков (около 11 м): близкие точки делят одну запись.
+// Если обе точки после округления совпали, ключ сохраняет их полную точность.
 // Цена этого — маршрут из кэша может начинаться в паре метров от запрошенной точки, для расчёта заряда это ничтожно.
 // Направление важно: A→B и B→A — разные записи (односторонние улицы).
 func (p *Provider) BuildRoute(ctx context.Context, from, to route.RoutePoint) ([]route.RouteSegment, error) {
@@ -184,7 +185,16 @@ func (p *Provider) save(ctx context.Context, key string, segs []route.RouteSegme
 // ---------------------------------------------------------------------------
 
 func cacheKey(from, to route.RoutePoint) string {
-	return keyPrefix + coord(from.Lat) + "," + coord(from.Lon) + ":" + coord(to.Lat) + "," + coord(to.Lon)
+	roundedFrom := coord(from.Lat) + "," + coord(from.Lon)
+	roundedTo := coord(to.Lat) + "," + coord(to.Lon)
+	if roundedFrom == roundedTo {
+		// Короткий маршрут и поездка на нулевое расстояние должны иметь разные ключи.
+		fullPoint := func(p route.RoutePoint) string {
+			return strconv.FormatFloat(p.Lat, 'g', -1, 64) + "," + strconv.FormatFloat(p.Lon, 'g', -1, 64)
+		}
+		return keyPrefix + "near:" + fullPoint(from) + ":" + fullPoint(to)
+	}
+	return keyPrefix + roundedFrom + ":" + roundedTo
 }
 
 func coord(v float64) string {

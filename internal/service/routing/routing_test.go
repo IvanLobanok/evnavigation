@@ -269,8 +269,13 @@ func TestAnalyzeRoute_InvalidInput(t *testing.T) {
 		startPct float64
 	}{
 		{"zero battery capacity", evmodel.EVModel{BatteryCapacityKwh: 0, AvgConsumptionKwh100km: 20}, 50},
+		{"non-finite capacity", evmodel.EVModel{BatteryCapacityKwh: math.Inf(1), AvgConsumptionKwh100km: 20}, 50},
+		{"zero consumption", evmodel.EVModel{BatteryCapacityKwh: 100}, 50},
+		{"negative consumption", evmodel.EVModel{BatteryCapacityKwh: 100, AvgConsumptionKwh100km: -20}, 50},
+		{"non-finite consumption", evmodel.EVModel{BatteryCapacityKwh: 100, AvgConsumptionKwh100km: math.NaN()}, 50},
 		{"negative percent", testEV, -1},
 		{"percent above 100", testEV, 100.1},
+		{"non-finite percent", testEV, math.NaN()},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -300,11 +305,83 @@ func TestAnalyzeRoute_ProviderErrorIsWrapped(t *testing.T) {
 	}
 }
 
+type providerFunc func(context.Context, route.RoutePoint, route.RoutePoint) ([]route.RouteSegment, error)
+
+func (p providerFunc) BuildRoute(ctx context.Context, from, to route.RoutePoint) ([]route.RouteSegment, error) {
+	return p(ctx, from, to)
+}
+
+func TestPlanRoute_RejectsInvalidProviderSegments(t *testing.T) {
+	tests := []struct {
+		name     string
+		segments []route.RouteSegment
+	}{
+		{"empty route", nil},
+		{"negative distance", []route.RouteSegment{{From: pt(0), To: pt(100), DistanceMeters: -1}}},
+		{"NaN distance", []route.RouteSegment{{From: pt(0), To: pt(100), DistanceMeters: math.NaN()}}},
+		{"infinite distance", []route.RouteSegment{{From: pt(0), To: pt(100), DistanceMeters: math.Inf(1)}}},
+		{"zero distance", []route.RouteSegment{{From: pt(0), To: pt(100)}}},
+		{"shorter than geometry", []route.RouteSegment{{From: pt(0), To: pt(100), DistanceMeters: 80_000}}},
+		{"wrong origin", []route.RouteSegment{{From: pt(10), To: pt(100), DistanceMeters: 100_000}}},
+		{"wrong destination", []route.RouteSegment{{From: pt(0), To: pt(90), DistanceMeters: 100_000}}},
+		{"gap between segments", []route.RouteSegment{
+			{From: pt(0), To: pt(40), DistanceMeters: 40_000},
+			{From: pt(50), To: pt(100), DistanceMeters: 50_000},
+		}},
+		{"invalid coordinates", []route.RouteSegment{
+			{From: pt(0), To: route.RoutePoint{Lat: 91}, DistanceMeters: 40_000},
+			{From: route.RoutePoint{Lat: 91}, To: pt(100), DistanceMeters: 60_000},
+		}},
+		{"non-finite coordinates", []route.RouteSegment{
+			{From: pt(0), To: route.RoutePoint{Lon: math.NaN()}, DistanceMeters: 40_000},
+			{From: route.RoutePoint{Lon: math.NaN()}, To: pt(100), DistanceMeters: 60_000},
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			svc, _, finder := newTestService(t, testConfig())
+			svc.routeProvider = providerFunc(func(context.Context, route.RoutePoint, route.RoutePoint) ([]route.RouteSegment, error) {
+				return tt.segments, nil
+			})
+			plan, err := svc.PlanRoute(t.Context(), pt(0), pt(100), testEV, 80)
+			if plan != nil || err == nil || !strings.Contains(err.Error(), "invalid provider route") {
+				t.Fatalf("plan = %+v, err = %v, want invalid provider route", plan, err)
+			}
+			if finder.calls != 0 {
+				t.Errorf("station searches = %d, want 0", finder.calls)
+			}
+		})
+	}
+}
+
+func TestPlanRoute_AcceptsCachedEndpointOffsets(t *testing.T) {
+	svc, _, _ := newTestService(t, testConfig())
+	svc.routeProvider = providerFunc(func(context.Context, route.RoutePoint, route.RoutePoint) ([]route.RouteSegment, error) {
+		return []route.RouteSegment{{From: pt(0.01), To: pt(99.99), DistanceMeters: 99_980}}, nil
+	})
+	plan, err := svc.PlanRoute(t.Context(), pt(0), pt(100), testEV, 80)
+	if err != nil {
+		t.Fatal(err)
+	}
+	approx(t, "distance", plan.TotalDistanceKm, 99.98, 1e-9)
+}
+
+func TestPlanRoute_CoincidentEndpointsAtZeroCharge(t *testing.T) {
+	svc, _, finder := newTestService(t, testConfig())
+	plan, err := svc.PlanRoute(t.Context(), pt(10), pt(10), testEV, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.TotalDistanceKm != 0 || len(plan.Legs) != 1 || len(plan.Stops) != 0 || finder.calls != 0 {
+		t.Fatalf("want zero-length trip without charging, got %+v and %d station searches", plan, finder.calls)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // PlanRoute
 //
 // База для большинства сценариев: старт 60% (= 300 км запаса), порог 15%.
-// Критическая точка наступает на 230-м км (14% остатка).
+// При сканировании порог достигается на 225-м км между точками провайдера.
 // ---------------------------------------------------------------------------
 
 func TestPlanRoute(t *testing.T) {
@@ -363,7 +440,7 @@ func TestPlanRoute(t *testing.T) {
 		},
 		{
 			name:     "station is farther back than the lookback limit",
-			stations: []station.ChargingStation{stn(1, 190)}, // 40 км назад, лимит 30
+			stations: []station.ChargingStation{stn(1, 185)}, // 40 км назад, лимит 30
 			startPct: 60, finishKm: 400,
 			wantErr: ErrNoStationNearby,
 		},
@@ -462,6 +539,111 @@ func TestPlanRoute_OneStopDetails(t *testing.T) {
 
 	// второй лег начинается с заряда TargetChargePercent
 	approx(t, "leg 1 start percent", plan.Legs[1].Points[0].RemainingBatteryPercent, 80, 1e-9)
+}
+
+func TestPlanRoute_FindsStationBetweenProviderPoints(t *testing.T) {
+	svc, _, _ := newTestService(t, testConfig(), stn(1, 75))
+	svc.routeProvider = providerFunc(func(_ context.Context, from, to route.RoutePoint) ([]route.RouteSegment, error) {
+		return []route.RouteSegment{{From: from, To: to, DistanceMeters: math.Abs(kmOf(to)-kmOf(from)) * 1000}}, nil
+	})
+
+	plan, err := svc.PlanRoute(t.Context(), pt(0), pt(100), testEV, 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Stops) != 1 || plan.Stops[0].Station.ID != 1 {
+		t.Fatalf("want station 1 inside the segment, got %+v", plan.Stops)
+	}
+	approx(t, "arrival at station", plan.Stops[0].ArrivalPercent, 15, 1e-9)
+}
+
+func TestPlanRoute_LowStartChargeSearchesAhead(t *testing.T) {
+	// Станция вне стартового радиуса (5 км), но достижима с запасом 12%.
+	svc, _, _ := newTestService(t, testConfig(), stn(1, 10))
+	plan, err := svc.PlanRoute(t.Context(), pt(0), pt(80), testEV, 14)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Stops) != 1 || plan.Stops[0].Station.ID != 1 {
+		t.Fatalf("want reachable station 1, got %+v", plan.Stops)
+	}
+	approx(t, "arrival at station", plan.Stops[0].ArrivalPercent, 12, 1e-9)
+}
+
+func TestPlanRoute_TakesAlternativeAfterDeadEnd(t *testing.T) {
+	for _, parallelism := range []int{1, 3} {
+		t.Run(fmt.Sprint(parallelism), func(t *testing.T) {
+			cfg := testConfig()
+			cfg.CandidateParallelism = parallelism
+			svc, _, _ := newTestService(t, cfg, stn(1, 225), stn(2, 229))
+
+			plan, err := svc.PlanRoute(t.Context(), pt(0), pt(552), testEV, 60)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(plan.Stops) != 1 || plan.Stops[0].Station.ID != 2 || len(plan.Legs) != 2 {
+				t.Fatalf("want completed plan via station 2, got %+v", plan)
+			}
+			approx(t, "arrival at destination", plan.Legs[1].last().RemainingBatteryPercent, 15.4, 1e-9)
+			approx(t, "total distance", plan.TotalDistanceKm, 552, 1e-9)
+		})
+	}
+}
+
+func TestPlanRoute_BacktracksAcrossSeveralStopsWithinLimit(t *testing.T) {
+	cfg := testConfig()
+	cfg.MaxStops = 2
+	// Ветка 1 → 3 исчерпывает лимит. До станции 4 можно доехать от станции 2,
+	// но запаса после станции 1 для этого мало.
+	svc, _, _ := newTestService(t, cfg, stn(1, 225), stn(2, 229), stn(3, 550), stn(4, 602))
+	plan, err := svc.PlanRoute(t.Context(), pt(0), pt(920), testEV, 60)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Stops) != 2 || plan.Stops[0].Station.ID != 2 || plan.Stops[1].Station.ID != 4 || len(plan.Legs) != 3 {
+		t.Fatalf("want completed plan via stations 2 and 4, got %+v", plan)
+	}
+	approx(t, "total distance", plan.TotalDistanceKm, 920, 1e-9)
+}
+
+func TestPlanRoute_ReturnsPartialPlanFromDeepestBranch(t *testing.T) {
+	cfg := testConfig()
+	cfg.MaxStops = 2
+	svc, _, _ := newTestService(t, cfg, stn(1, 225), stn(2, 229), stn(3, 602))
+	plan, err := svc.PlanRoute(t.Context(), pt(0), pt(950), testEV, 60)
+	if !errors.Is(err, ErrTooManyStops) || plan == nil {
+		t.Fatalf("plan = %+v, err = %v, want partial plan at stop limit", plan, err)
+	}
+	if len(plan.Stops) != 2 || plan.Stops[0].Station.ID != 2 || plan.Stops[1].Station.ID != 3 || len(plan.Legs) != 2 {
+		t.Fatalf("want partial plan via stations 2 and 3, got %+v", plan)
+	}
+	approx(t, "partial distance", plan.TotalDistanceKm, 602, 1e-9)
+}
+
+func TestPlanRoute_ZeroReserveStillRequiresEnoughEnergy(t *testing.T) {
+	cfg := testConfig()
+	cfg.MinArrivalPercent = 0
+	t.Run("energy runs out before station", func(t *testing.T) {
+		svc, prov, _ := newTestService(t, cfg, stn(1, 4))
+		prov.detour = 2 // 4 км по прямой, 8 км по дороге при запасе хода 5 км.
+		plan, err := svc.PlanRoute(t.Context(), pt(0), pt(50), testEV, 1)
+		if !errors.Is(err, ErrStationUnreachable) || plan == nil || len(plan.Stops) != 0 {
+			t.Fatalf("plan = %+v, err = %v, want unreachable station", plan, err)
+		}
+		if prov.calls != 2 {
+			t.Errorf("provider calls = %d, want 2 (station passes straight-line filter)", prov.calls)
+		}
+	})
+	t.Run("energy runs out at station", func(t *testing.T) {
+		svc, _, _ := newTestService(t, cfg, stn(1, 5))
+		plan, err := svc.PlanRoute(t.Context(), pt(0), pt(50), testEV, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(plan.Stops) != 1 || plan.Stops[0].ArrivalPercent != 0 {
+			t.Fatalf("want one stop reached at exactly 0%%, got %+v", plan.Stops)
+		}
+	})
 }
 
 func TestPlanRoute_UnreachableStationIsCheckedOnlyOnce(t *testing.T) {
@@ -583,11 +765,11 @@ func slowFor(slowKm float64, d time.Duration) func(context.Context, route.RouteP
 }
 
 func TestPlanRoute_ParallelPicksNearestReachableEvenIfLaterOneAnswersFirst(t *testing.T) {
-	// Первая точка поиска - критическая, 230-й км; станции идут от ближайшей к ней: 1 (229 км), затем 2 (228 км).
+	// Первая точка поиска - критическая, 225-й км; станции идут от ближайшей к ней: 1 (224 км), затем 2 (223 км).
 	// Обе достижимы. Ответ о станции 1 приходит позже, чем о станции 2, но победить должна первая по порядку,
 	// как и при последовательной проверке.
-	svc, prov, _ := newTestService(t, parallelConfig(3), stn(1, 229), stn(2, 228))
-	prov.onCall = slowFor(229, 80*time.Millisecond)
+	svc, prov, _ := newTestService(t, parallelConfig(3), stn(1, 224), stn(2, 223))
+	prov.onCall = slowFor(224, 80*time.Millisecond)
 
 	plan, err := svc.PlanRoute(context.Background(), pt(0), pt(400), testEV, 60)
 	if err != nil {
@@ -617,7 +799,7 @@ func TestPlanRoute_ParallelSameChoiceAsSequential(t *testing.T) {
 func TestPlanRoute_ParallelChecksCandidatesConcurrently(t *testing.T) {
 	// Все три кандидата должны оказаться «в полёте» одновременно: каждый вызов провайдера ждёт, пока начнут остальные.
 	// При последовательной проверке такой барьер никогда бы не открылся.
-	svc, prov, _ := newTestService(t, parallelConfig(3), stn(1, 229), stn(2, 228), stn(3, 227))
+	svc, prov, _ := newTestService(t, parallelConfig(3), stn(1, 224), stn(2, 223), stn(3, 222))
 
 	var started sync.WaitGroup
 	started.Add(3)
@@ -625,7 +807,7 @@ func TestPlanRoute_ParallelChecksCandidatesConcurrently(t *testing.T) {
 	go func() { started.Wait(); close(allStarted) }()
 
 	prov.onCall = func(_ context.Context, _, to route.RoutePoint) error {
-		if kmOf(to) > 229.5 { // общий анализ маршрута и участок после станции проходят без ожидания
+		if kmOf(to) > 224.5 { // общий анализ маршрута и участок после станции проходят без ожидания
 			return nil
 		}
 		started.Done()
@@ -643,6 +825,46 @@ func TestPlanRoute_ParallelChecksCandidatesConcurrently(t *testing.T) {
 	}
 	if plan.Stops[0].Station.ID != 1 {
 		t.Errorf("got station %d, want 1", plan.Stops[0].Station.ID)
+	}
+}
+
+func TestPlanRoute_ParallelCancelsUnneededCandidateAfterContinuation(t *testing.T) {
+	svc, prov, _ := newTestService(t, parallelConfig(2), stn(1, 224), stn(2, 223), stn(3, 540))
+	started := make(chan struct{})
+	cancelled := make(chan struct{})
+	prov.onCall = func(ctx context.Context, from, to route.RoutePoint) error {
+		if from != pt(0) {
+			return nil
+		}
+		switch to {
+		case pt(224):
+			select {
+			case <-started:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		case pt(223):
+			close(started)
+			<-ctx.Done()
+			close(cancelled)
+			return ctx.Err()
+		}
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	plan, err := svc.PlanRoute(ctx, pt(0), pt(800), testEV, 60)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Stops) != 2 || plan.Stops[0].Station.ID != 1 || plan.Stops[1].Station.ID != 3 {
+		t.Fatalf("want completed plan via stations 1 and 3, got %+v", plan)
+	}
+	select {
+	case <-cancelled:
+	default:
+		t.Fatal("the slower unused candidate was not cancelled")
 	}
 }
 
@@ -675,7 +897,7 @@ func TestPlanRoute_ParallelismIsBounded(t *testing.T) {
 }
 
 func TestPlanRoute_ParallelProviderErrorIsReturned(t *testing.T) {
-	// порядок кандидатов от критической точки (230-й км): станция 1 (229 км), 2 (228 км), 3 (227 км); все достижимы
+	// порядок кандидатов от критической точки (225-й км): станция 1 (224 км), 2 (223 км), 3 (222 км); все достижимы
 	failAt := func(km float64) func(context.Context, route.RoutePoint, route.RoutePoint) error {
 		return func(_ context.Context, _, to route.RoutePoint) error {
 			if math.Abs(kmOf(to)-km) < 1e-6 {
@@ -686,8 +908,8 @@ func TestPlanRoute_ParallelProviderErrorIsReturned(t *testing.T) {
 	}
 
 	t.Run("failure to the right of the winner does not matter", func(t *testing.T) {
-		svc, prov, _ := newTestService(t, parallelConfig(3), stn(1, 229), stn(2, 228), stn(3, 227))
-		prov.onCall = failAt(228) // станция 2; победитель - станция 1, как при последовательной проверке
+		svc, prov, _ := newTestService(t, parallelConfig(3), stn(1, 224), stn(2, 223), stn(3, 222))
+		prov.onCall = failAt(223) // станция 2; победитель - станция 1, как при последовательной проверке
 
 		plan, err := svc.PlanRoute(context.Background(), pt(0), pt(400), testEV, 60)
 		if err != nil {
@@ -699,8 +921,8 @@ func TestPlanRoute_ParallelProviderErrorIsReturned(t *testing.T) {
 	})
 
 	t.Run("failure to the left of the winner is returned", func(t *testing.T) {
-		svc, prov, _ := newTestService(t, parallelConfig(3), stn(1, 229), stn(2, 228), stn(3, 227))
-		prov.onCall = failAt(229) // станция 1 идёт первой: последовательная проверка тоже споткнулась бы на ней
+		svc, prov, _ := newTestService(t, parallelConfig(3), stn(1, 224), stn(2, 223), stn(3, 222))
+		prov.onCall = failAt(224) // станция 1 идёт первой: последовательная проверка тоже споткнулась бы на ней
 
 		if _, err := svc.PlanRoute(context.Background(), pt(0), pt(400), testEV, 60); !errors.Is(err, errBoom) {
 			t.Errorf("got %v, want errBoom", err)
@@ -709,9 +931,9 @@ func TestPlanRoute_ParallelProviderErrorIsReturned(t *testing.T) {
 }
 
 func TestPlanRoute_ParallelPanicBecomesError(t *testing.T) {
-	svc, prov, _ := newTestService(t, parallelConfig(3), stn(1, 229), stn(2, 228))
+	svc, prov, _ := newTestService(t, parallelConfig(3), stn(1, 224), stn(2, 223))
 	prov.onCall = func(_ context.Context, _, to route.RoutePoint) error {
-		if math.Abs(kmOf(to)-229) < 1e-6 {
+		if math.Abs(kmOf(to)-224) < 1e-6 {
 			panic("provider bug")
 		}
 		return nil
@@ -814,12 +1036,21 @@ func TestNewService_ConfigValidation(t *testing.T) {
 		{"target equal to critical", func(c *Config) { c.TargetChargePercent = c.CriticalChargePercent }, true},
 		{"min arrival above critical", func(c *Config) { c.MinArrivalPercent = 20 }, true},
 		{"min arrival equal to critical", func(c *Config) { c.MinArrivalPercent = c.CriticalChargePercent }, true},
+		{"negative min arrival", func(c *Config) { c.MinArrivalPercent = -1 }, true},
+		{"zero min arrival", func(c *Config) { c.MinArrivalPercent = 0 }, false},
+		{"non-finite min arrival", func(c *Config) { c.MinArrivalPercent = math.NaN() }, true},
+		{"non-finite critical", func(c *Config) { c.CriticalChargePercent = math.NaN() }, true},
+		{"non-finite target", func(c *Config) { c.TargetChargePercent = math.Inf(1) }, true},
 		{"target at 100", func(c *Config) { c.TargetChargePercent = 100 }, true},
 		{"target above 100", func(c *Config) { c.TargetChargePercent = 120 }, true},
 		{"target just below 100", func(c *Config) { c.TargetChargePercent = 99.9 }, false},
 		{"zero max stops", func(c *Config) { c.MaxStops = 0 }, true},
 		{"negative max stops", func(c *Config) { c.MaxStops = -1 }, true},
 		{"zero station candidates", func(c *Config) { c.MaxStationCandidates = 0 }, true},
+		{"zero search radius", func(c *Config) { c.SearchRadiusMeters = 0 }, true},
+		{"zero search step", func(c *Config) { c.LookbackStepKm = 0 }, true},
+		{"negative max lookback", func(c *Config) { c.MaxLookbackKm = -1 }, true},
+		{"zero max lookback", func(c *Config) { c.MaxLookbackKm = 0 }, false},
 	}
 
 	for _, tc := range tests {

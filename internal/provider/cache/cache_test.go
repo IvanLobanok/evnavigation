@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/IvanLobanok/evnavigation/internal/models/route"
+	"github.com/IvanLobanok/evnavigation/internal/provider/mock"
 )
 
 var (
@@ -255,6 +256,26 @@ func TestBuildRoute_NearbyPointsShareAnEntryButDistantOnesDoNot(t *testing.T) {
 	}
 }
 
+func TestBuildRoute_ShortTripDoesNotReuseStationaryRoute(t *testing.T) {
+	near := route.RoutePoint{Lat: minsk.Lat + 0.00001, Lon: minsk.Lon}
+	p, err := New(&mock.MockProvider{}, newFakeStore(), time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		to   route.RoutePoint
+		zero bool
+	}{{minsk, true}, {near, false}, {minsk, true}, {near, false}} {
+		segs, err := p.BuildRoute(t.Context(), minsk, tt.to)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(segs) != 1 || segs[0].To != tt.to || (segs[0].DistanceMeters == 0) != tt.zero {
+			t.Fatalf("unexpected route to %+v: %+v", tt.to, segs)
+		}
+	}
+}
+
 func TestCacheKey(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -264,7 +285,7 @@ func TestCacheKey(t *testing.T) {
 		{"typical", minsk, dzerzhinsk, "route:v1:53.9006,27.5590:53.6833,27.1333"},
 		{"rounds to 4 decimals", route.RoutePoint{Lat: 53.90064, Lon: 27.55896}, route.RoutePoint{Lat: 1, Lon: 2}, "route:v1:53.9006,27.5590:1.0000,2.0000"},
 		{"negative coordinates", route.RoutePoint{Lat: -33.9, Lon: -70.7}, route.RoutePoint{Lat: -34.6, Lon: -58.4}, "route:v1:-33.9000,-70.7000:-34.6000,-58.4000"},
-		{"negative zero is normalised", route.RoutePoint{Lat: -0.00001, Lon: 0}, route.RoutePoint{Lat: 0.00001, Lon: -0.00004}, "route:v1:0.0000,0.0000:0.0000,0.0000"},
+		{"negative zero is normalised", route.RoutePoint{Lat: -0.00001, Lon: 0}, route.RoutePoint{Lat: 1, Lon: -0.00004}, "route:v1:0.0000,0.0000:1.0000,0.0000"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
